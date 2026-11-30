@@ -1,6 +1,7 @@
 """Train the terminal cost of the short-horizon MPC with SAC-ZOP (ROADMAP steps 11-13).
 
-The actor outputs theta (7 terminal log-weights, docs/PROBLEM_SPEC.md section 3)
+The actor outputs theta (7 terminal log-weights, or with --theta full also 21
+couplings; docs/PROBLEM_SPEC.md section 3)
 from the env observation, starting at the initial theta (residual actor); the
 MPC turns theta into jerk and steering rate. Validation runs on the validation
 split; the best checkpoint is kept.
@@ -28,6 +29,7 @@ sys.path.insert(0, str(ROOT / "external" / "TUM-CONTROL"))
 from leapc_lab.planner import ControllerFromPlanner  # noqa: E402
 from mpc_sac.rl.sac_zop import SacZopTrainer, SacZopTrainerConfig  # noqa: E402
 
+from latch13.controllers.leapc_ocp import theta_spec  # noqa: E402
 from latch13.controllers.ocp import default_stage_weights, load_stage_weights, weights_tag  # noqa: E402
 from latch13.controllers.planner import RacingPlanner, RacingPlannerConfig  # noqa: E402
 from latch13.learning.policy import actor_config  # noqa: E402
@@ -117,6 +119,9 @@ def main():
     parser.add_argument("--log-interval", type=int, default=1000, help="log every this many steps")
     parser.add_argument("--dtype", choices=("float64", "float32"), default="float64",
                         help="networks and replay buffer; the MPC always solves in float64")
+    parser.add_argument("--theta", choices=("diagonal", "full"), default="diagonal",
+                        help="terminal cost form: 7 diagonal weights, or full matrix (weights x correlation, "
+                             "28 numbers; spec section 3, stage B)")
     parser.add_argument("--stage-weights", metavar="FILE",
                         help="stage weights from a JSON file (scripts/tune_stage_weights.py), or "
                              "'hand-picked'; default: the tuned weights of this horizon")
@@ -125,7 +130,7 @@ def main():
     parser.add_argument("--output", help="run directory; an existing one is continued")
     args = parser.parse_args()
 
-    kind = "constant" if args.constant_theta else "road"
+    kind = ("constant" if args.constant_theta else "road") + ("_full" if args.theta == "full" else "")
     output = Path(args.output).resolve() if args.output else (
         ROOT / "results" / "rl" / f"sac_zop_{kind}_N{args.N}" /
         f"{datetime.now().strftime('%Y%m%d-%H%M%S')}_seed{args.seed}"
@@ -143,9 +148,9 @@ def main():
     stage_weights = (load_stage_weights(args.stage_weights) if args.stage_weights
                      else default_stage_weights(args.N))
     planner_cfg = RacingPlannerConfig(N=args.N, dt=train_env.dt, near_vertices=env_options.near_vertices,
-                                      stage_weights=stage_weights)
+                                      stage_weights=stage_weights, theta=theta_spec(args.theta))
     # One compiled solver per horizon, reused across runs; acados rebuilds it when the OCP changes.
-    code = f"N{args.N}_w{weights_tag(stage_weights)}"
+    code = f"N{args.N}_w{weights_tag(stage_weights)}" + ("_full" if args.theta == "full" else "")
     planner = RacingPlanner(TUM_CONFIG, ROOT / "results" / "generated" / "leapc" / "planner" / code, planner_cfg)
     cfg = trainer_config(args)
 

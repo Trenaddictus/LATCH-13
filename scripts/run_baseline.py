@@ -71,7 +71,7 @@ def learned_constant_theta(args, track, stage_weights):
     """theta of a --constant-theta training run, checked against this run's settings."""
     from dataclasses import asdict
 
-    from latch13.learning.policy import best_checkpoint, constant_theta, run_config
+    from latch13.learning.policy import best_checkpoint, constant_theta, run_config, run_theta_spec
     from latch13.simulation.env import RacingEnv
 
     run_dir = Path(args.learned).resolve()
@@ -86,9 +86,11 @@ def learned_constant_theta(args, track, stage_weights):
         theta = constant_theta(run_dir, step, env.observation_space, env.action_space)
     except ValueError as error:
         raise SystemExit(str(error)) from None
-    return theta, {"run": str(run_dir), "step": step, "validation_score": score,
-                   "log_weights": theta["log_weights"].tolist(),
-                   "weights": np.exp(theta["log_weights"]).tolist()}
+    return theta, run_theta_spec(run_dir), {
+        "run": str(run_dir), "step": step, "validation_score": score,
+        **{name: value.tolist() for name, value in theta.items()},
+        "weights": np.exp(theta["log_weights"]).tolist(),
+    }
 
 
 def run(args):
@@ -148,18 +150,19 @@ def run(args):
         )
     else:
         from latch13.controllers.leapc_fixed import build_fixed_theta_solver
-        theta, learned = None, None
+        theta, spec, learned = None, None, None
         if args.learned:
-            theta, learned = learned_constant_theta(args, track, stage_weights)
+            theta, spec, learned = learned_constant_theta(args, track, stage_weights)
             print(f"Learned terminal cost: {learned['run']} at step {learned['step']}: weights "
                   + ", ".join(f"{w:.4g}" for w in learned["weights"]))
             (output / "learned_theta.json").write_text(json.dumps(learned, indent=2), encoding="utf-8")
         # Stable directory, so compiled code is reused; acados rebuilds it if the OCP changes.
         generated = (ROOT / "results" / "generated" / "leapc" / "closed_loop" /
-                     f"N{args.N}_dt{args.dt}_m{args.track_margin}_w{weights_tag(stage_weights)}")
+                     f"N{args.N}_dt{args.dt}_m{args.track_margin}_w{weights_tag(stage_weights)}"
+                     + ("_full" if spec is not None and spec.form == "full" else ""))
         solver = build_fixed_theta_solver(
             TUM_CONFIG, generated, N=args.N, dt=args.dt, shift=args.controller == "leapc",
-            stage_weights=stage_weights, constraints=constraints, theta=theta,
+            stage_weights=stage_weights, constraints=constraints, theta=theta, theta_spec=spec,
         )
     initialize_solver(solver, xf, args.N, args.dt)
     simulator, sim_dt = plant.simulator, plant.sim_dt

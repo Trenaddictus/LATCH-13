@@ -106,11 +106,18 @@ class FixedThetaSolver:
 
 def build_fixed_theta_solver(
     config_dir, export_directory, N=10, dt=0.08, *,
-    theta=None, shift=True, stage_weights=None, constraints=None,
+    theta=None, shift=True, stage_weights=None, constraints=None, theta_spec=None,
 ):
-    """Single-problem Leap-C solver for the closed-loop runner."""
-    mpc, _, _ = build_diff_mpc(
-        config_dir, export_directory, N, dt, stage_weights=stage_weights,
+    """Single-problem Leap-C solver for the closed-loop runner.
+
+    ``theta`` holds the values (default: the default terminal cost, with zero
+    couplings for the full-matrix form); ``theta_spec`` the form
+    (``leapc_ocp.theta_spec``; default: diagonal).
+    """
+    mpc, _, defaults = build_diff_mpc(
+        config_dir, export_directory, N, dt, theta=theta_spec, stage_weights=stage_weights,
         constraints=constraints, n_batch_init=1, num_threads=1, dtype=torch.float64,
     )
-    return FixedThetaSolver(mpc, theta if theta is not None else phase1_theta(), N, shift=shift)
+    if theta is None:
+        theta = {**defaults, **phase1_theta()}
+    return FixedThetaSolver(mpc, theta, N, shift=shift)

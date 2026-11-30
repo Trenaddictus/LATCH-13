@@ -16,7 +16,8 @@ per run in results/compare/<time>/.
         --learned results/rl/step12b_constant_seed3 results/rl/step13b_road_seed0
 
 --start test (default) drives the held-out test section (corners 5+6) from
-s = 1300 m at 20 m/s; --start lap a full lap from s = 0 at 10 m/s. Each learned
+s = 1300 m at 20 m/s; --start hairpin the hairpin (corners 3+4) from s = 450 m
+at 25 m/s to 1000 m; --start lap a full lap from s = 0 at 10 m/s. Each learned
 run uses its best validation checkpoint (val_log.csv), or RUN:STEP for another.
 Run with the venv activated.
 """
@@ -39,7 +40,8 @@ sys.path.insert(0, str(ROOT / "external" / "TUM-CONTROL"))
 from latch13.controllers.leapc_fixed import build_fixed_theta_solver  # noqa: E402
 from latch13.controllers.ocp import ConstraintOptions, default_stage_weights, weights_tag  # noqa: E402
 from latch13.controllers.planner import RacingPlanner, RacingPlannerConfig  # noqa: E402
-from latch13.learning.policy import best_checkpoint, load_actor, theta_function  # noqa: E402
+from latch13.controllers.leapc_ocp import theta_spec  # noqa: E402
+from latch13.learning.policy import best_checkpoint, load_actor, run_theta_spec, theta_function  # noqa: E402
 from latch13.simulation.closed_loop import (  # noqa: E402
     constant_speed_progress, initialize_solver, shifted_progress, solve_with_recovery, stage_parameters,
 )
@@ -49,7 +51,9 @@ from latch13.tracks.f1tenth import load_track  # noqa: E402
 TUM_CONFIG = ROOT / "external" / "TUM-CONTROL" / "Config" / "EDGAR"
 TRACK_ROOT = ROOT / "external" / "f1tenth_racetracks"
 GENERATED = ROOT / "results" / "generated" / "leapc"
-STARTS = {"test": ("test", 1300.0, 20.0, 450), "lap": ("full", 0.0, 10.0, 3200)}  # mode, s, v, steps
+# mode, s [m], v [m/s], steps. "hairpin" is the hairpin part of validation (corners 3+4, ends at 1000 m).
+STARTS = {"test": ("test", 1300.0, 20.0, 450), "lap": ("full", 0.0, 10.0, 3200),
+          "hairpin": ("val", 450.0, 25.0, 450)}
 
 
 class SolverController:
@@ -157,28 +161,72 @@ def summary(name, run):
     }
 
 
+def line_style(name, index):
+    """Benchmarks in black and grey; up to 20 learned controllers in distinct colours."""
+    import matplotlib.pyplot as plt
+
+    if name == "N38 default":
+        return {"color": "black", "linewidth": 1.6}
+    if name == "N10 default":
+        return {"color": "0.55", "linewidth": 1.6, "linestyle": "--"}
+    colors = plt.get_cmap("tab20").colors
+    return {"color": colors[index % len(colors)], "linewidth": 1.0,
+            "linestyle": "-" if index < len(colors) else ":"}
+
+
 def plot(runs, path, title):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(4, 1, figsize=(12, 11), sharex=True)
+    fig, axes = plt.subplots(5, 1, figsize=(13, 13.5), sharex=True)
+    learned = 0
     for name, run in runs.items():
+        style = line_style(name, learned)
+        learned += name not in ("N38 default", "N10 default")
         label = f"{name} ({run.attrs['end']})"
-        axes[0].plot(run.s_m, run.vx_mps, label=label)
-        axes[1].plot(run.s_m, run.ey_m, label=label)
-        axes[2].plot(run.s_m, run.time_s, label=label)
-        axes[3].plot(run.s_m, run.margin_m, label=label)
-    for ax, ylabel in zip(axes, ("speed [m/s]", "ey [m]", "time [s]", "body to edge [m]")):
+        axes[0].plot(run.s_m, run.vx_mps, label=label, **style)
+        axes[1].plot(run.s_m, run.ey_m, **style)
+        axes[2].plot(run.s_m, run.time_s, **style)
+        axes[3].plot(run.s_m, run.margin_m, **style)
+        axes[4].plot(run.s_m, run.controller_ms, **{**style, "linewidth": 0.7})
+    for ax, ylabel in zip(axes, ("speed [m/s]", "ey [m]", "time [s]", "body to edge [m]",
+                                 "controller time per step [ms]")):
         ax.set_ylabel(ylabel)
         ax.grid(alpha=0.3)
     axes[3].axhline(0, color="r", linewidth=0.8)
-    axes[-1].set_xlabel("s [m] (lap position for --start test)")
-    axes[0].legend(fontsize="small")
+    # Wall-clock time of each controller call (MPC solve, plus the network for learned theta),
+    # on a log scale; 80 ms is one MPC step, the real-time limit.
+    axes[4].set_yscale("log")
+    axes[4].axhline(80, color="r", linewidth=0.8)
+    axes[4].text(0.002, 80, " 80 ms = one MPC step", color="r", fontsize="small", va="bottom",
+                 transform=axes[4].get_yaxis_transform())
+    axes[-1].set_xlabel("s [m] (lap position)")
     axes[0].set_title(title)
+    # Outside the panels, so that many controllers do not shrink them.
+    fig.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize="small", frameon=False)
     fig.tight_layout()
-    fig.savefig(path, dpi=120)
+    fig.savefig(path, dpi=120, bbox_inches="tight")
     plt.close(fig)
+
+
+def replot(folder):
+    """Redraw comparison.png of a saved comparison from its CSVs (no driving)."""
+    folder = Path(folder)
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    summary = pd.read_csv(folder / "summary.csv")
+    runs = {}
+    for name, end in zip(summary.controller, summary.end):
+        run = pd.read_csv(folder / f"{name.replace(' ', '_')}.csv")
+        run.attrs["end"] = end
+        runs[name] = run
+    start = config["start_state"]
+    plot(runs, folder / "comparison.png", plot_title(config["start"], start[0], start[3], len(runs)))
+    print(f"Saved {folder / 'comparison.png'}")
+
+
+def plot_title(start, s0, v0, count):
+    return f"Silverstone, start {start} (s = {s0:g} m, {v0:g} m/s), {count} controllers"
 
 
 def main():
@@ -189,13 +237,17 @@ def main():
                              "compare the two fixed controllers only")
     parser.add_argument("--step", type=int, help="checkpoint step, with a single --learned run")
     parser.add_argument("--start", choices=sorted(STARTS), default="test")
-    parser.add_argument("--steps", type=int, help="step limit; default 450 (test) or 3200 (lap)")
+    parser.add_argument("--steps", type=int, help="step limit; default 450 (test, hairpin) or 3200 (lap)")
     parser.add_argument("--live", nargs="?", type=int, choices=(1, 2), const=1, metavar="MODE",
                         help="live TUM-CONTROL view of each run: 1 = track (default), 2 = with panels")
     parser.add_argument("--live-every", type=int, default=1, help="redraw the live view every N steps")
     parser.add_argument("--live-rate", type=float, help="pace the live view to this multiple of real time")
     parser.add_argument("--output", help="output directory; default results/compare/<time>")
+    parser.add_argument("--replot", metavar="DIR", help="only redraw comparison.png of a saved comparison")
     args = parser.parse_args()
+    if args.replot:
+        replot(args.replot)
+        return
 
     mode, s0, v0, default_steps = STARTS[args.start]
     steps = args.steps or default_steps
@@ -209,8 +261,17 @@ def main():
         "%Y%m%d-%H%M%S")
     output.mkdir(parents=True, exist_ok=True)
 
-    planner = RacingPlanner(TUM_CONFIG, GENERATED / "planner" / f"N10_w{weights_tag(default_stage_weights(10))}",
-                            RacingPlannerConfig())
+    planners = {}
+
+    def planner_for(spec):
+        """One planner per theta form, compiled in the same folder as train_rl.py uses."""
+        if spec.form not in planners:
+            code = f"N10_w{weights_tag(default_stage_weights(10))}" + ("_full" if spec.form == "full" else "")
+            planners[spec.form] = RacingPlanner(TUM_CONFIG, GENERATED / "planner" / code,
+                                                RacingPlannerConfig(theta=spec))
+        return planners[spec.form]
+
+    planner = planner_for(theta_spec("diagonal"))
     initial = {name: torch.as_tensor(value[None]) for name, value in planner.default_param(None).items()}
     controllers = {"N38 default": SolverController(track, 38), "N10 default": PlannerController(
         planner, lambda observation: initial)}
@@ -226,10 +287,11 @@ def main():
             parser.error(f"{path} is not a training run (no run_config.json)")
         step = int(step_text) if step_text else args.step
         step, score = (step, None) if step else best_checkpoint(run_dir)
+        run_planner = planner_for(run_theta_spec(run_dir))
         actor = load_actor(run_dir, step, env.observation_space, env.action_space,
-                           ControllerFromPlanner(planner))
+                           ControllerFromPlanner(run_planner))
         name = f"N10 {run_dir.name}" if len(args.learned) > 1 else "N10 learned"
-        controllers[name] = PlannerController(planner, theta_function(actor))
+        controllers[name] = PlannerController(run_planner, theta_function(actor))
         notes.append(f"{run_dir.name} at step {step}" + (f" (validation {score:.1f})" if score else ""))
         print(f"{name}: {notes[-1]}")
     note = ("learned: " + "; ".join(notes)) if notes else ""
@@ -243,7 +305,7 @@ def main():
     table.to_csv(output / "summary.csv", index=False)
     (output / "config.json").write_text(json.dumps({**vars(args), "start_state": start, "note": note},
                                                    indent=2), encoding="utf-8")
-    plot(runs, output / "comparison.png", f"Silverstone, start {args.start} (s = {s0:g} m, {v0:g} m/s). {note}")
+    plot(runs, output / "comparison.png", plot_title(args.start, s0, v0, len(runs)))
     print(table.to_string(index=False))
     print(f"Saved {output}")
 

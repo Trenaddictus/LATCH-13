@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "external" / "TUM-CONTROL"))
 
 from latch13.controllers.leapc_ocp import (  # noqa: E402
-    SENSITIVITY_SOLVER_OPTIONS, DiagonalTerminalTheta, build_diff_mpc,
+    SENSITIVITY_SOLVER_OPTIONS, build_diff_mpc, theta_spec,
 )
 from latch13.controllers.ocp import SolverOptions  # noqa: E402
 from latch13.tracks.f1tenth import load_track  # noqa: E402
@@ -65,22 +65,36 @@ def stage_parameters(track, states, N, dt):
     return np.stack((track.curvature(progress), *track.edges(progress)), axis=-1)
 
 
+SPEC = theta_spec("diagonal")  # set from --theta in main()
+
+
 def sample_thetas(count, rng):
-    spec = DiagonalTerminalTheta()
-    box = spec.space()["log_weights"]
-    thetas = rng.uniform(box.low, box.high, (count, box.shape[0]))
-    thetas[0::4] = spec.defaults()["log_weights"]
-    braking = np.array(spec.weights)
-    braking[2] = 1.0  # a strong pull on the terminal speed
-    thetas[1::4] = np.log(braking)
+    """Flat theta rows: the default, a braking one (both with zero couplings), and random ones."""
+    boxes = SPEC.space().spaces
+    low = np.concatenate([box.low for box in boxes.values()])
+    high = np.concatenate([box.high for box in boxes.values()])
+    thetas = rng.uniform(low, high, (count, len(low)))
+    default = np.concatenate(list(SPEC.defaults().values()))
+    braking = default.copy()
+    braking[2] = np.log(1.0)  # a strong pull on the terminal speed
+    thetas[0::4], thetas[1::4] = default, braking
     return thetas
+
+
+def split(theta):
+    """Flat theta rows to the named parameters of SPEC."""
+    values, start = {}, 0
+    for name, default in SPEC.defaults().items():
+        values[name] = theta[:, start:start + len(default)]
+        start += len(default)
+    return values
 
 
 def solve(mpc, states, track_p, theta, ctx=None):
     theta = torch.as_tensor(theta, dtype=torch.float64)
     return mpc(
         torch.as_tensor(states, dtype=torch.float64), ctx=ctx,
-        params={"log_weights": theta, "track": track_p},
+        params={**split(theta), "track": track_p},
     )
 
 
@@ -122,10 +136,14 @@ def main():
     parser.add_argument("--N", type=int, default=10)
     parser.add_argument("--samples", type=int, default=240)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--theta", choices=("diagonal", "full"), default="diagonal",
+                        help="terminal cost form (full: weights x correlation, 28 numbers)")
     parser.add_argument("--phase1-tolerance", action="store_true",
                         help="test the Phase 1 driving tolerances instead (expected to fail)")
     parser.add_argument("--output", default=str(ROOT / "results" / "generated" / "leapc"))
     args = parser.parse_args()
+    global SPEC
+    SPEC = theta_spec(args.theta)
 
     rng, dt = np.random.default_rng(args.seed), 0.08
     track = load_track(TRACK_ROOT, args.track, args.scale)
@@ -148,7 +166,7 @@ def main():
 
     def build(name, solver_options):
         return build_diff_mpc(
-            TUM_CONFIG, Path(args.output) / f"N{args.N}" / name, args.N, dt,
+            TUM_CONFIG, Path(args.output) / f"N{args.N}_{args.theta}" / name, args.N, dt, theta=SPEC,
             solver_options=solver_options, n_batch_init=args.samples, dtype=torch.float64,
         )[0]
 

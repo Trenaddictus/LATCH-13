@@ -48,7 +48,7 @@ class RacingPlannerConfig:
 
     N: int = 10
     dt: float = 0.08
-    theta: DiagonalTerminalTheta = field(default_factory=DiagonalTerminalTheta)
+    theta: DiagonalTerminalTheta = field(default_factory=DiagonalTerminalTheta)  # or FullMatrixTheta
     stage_weights: object = None
     constraints: object = None
     solver_options: object = None

@@ -10,13 +10,14 @@ this module changes only what Leap-C needs:
 * the terminal cost reads theta (``p_global``, differentiable). Curvature and
   track edges stay non-differentiable stage parameters ("track").
 
-Terminal cost, docs/PROBLEM_SPEC.md section 3 (the supervisor's form), stage A:
+Terminal cost, docs/PROBLEM_SPEC.md section 3 (the supervisor's form), with
+xi = [ey, epsi, vx, vy, r, delta, a] (the terminal state without s):
 
-    V_f = xi' L L' xi = sum_i exp(log_weights_i) * xi_i^2
-    xi  = [ey, epsi, vx, vy, r, delta, a]   (the terminal state without s)
-    L   = diag(exp(log_weights / 2))
-
-Stage B (full matrix) only has to fill the lower triangle of L.
+* stage A, ``DiagonalTerminalTheta``: V_f = sum_i exp(log_weights_i) * xi_i^2.
+* stage B, ``FullMatrixTheta``: V_f = (D xi)' R (D xi), D = diag(exp(log_weights / 2)),
+  R a correlation matrix (unit diagonal) built from 21 couplings. The diagonal
+  weights keep their meaning and bounds; the couplings only add cross terms,
+  and all-zero couplings give exactly stage A.
 
 As with ``ocp.py``, external/TUM-CONTROL must be on sys.path.
 """
@@ -78,12 +79,17 @@ class DiagonalTerminalTheta:
     def defaults(self):
         return OrderedDict(log_weights=np.log(np.asarray(self.weights, dtype=float)))
 
+    form = "diagonal"
+
+    def terminal_cost(self, x, symbols):
+        return _weighted_square(x, symbols["log_weights"])
+
     def space(self):
         if not len(self.weights) == len(self.weights_min) == len(self.weights_max):
             raise ValueError("weights, weights_min and weights_max must have the same length")
         low = OrderedDict(log_weights=np.log(np.asarray(self.weights_min, dtype=float)))
         high = OrderedDict(log_weights=np.log(np.asarray(self.weights_max, dtype=float)))
-        for name, value in self.defaults().items():
+        for name, value in DiagonalTerminalTheta.defaults(self).items():
             if not np.all((low[name] < value) & (value < high[name])):
                 raise ValueError(f"Default {name} must lie strictly inside its bounds")
         return gym.spaces.Dict(OrderedDict(
@@ -103,12 +109,78 @@ def _rk4(rhs, x, u, p, dt, substeps):
     return x
 
 
-def _terminal_cost(x, log_weights):
+def _scaled_state(x, log_weights):
+    """D xi with D = diag(exp(log_weights / 2)) and xi the terminal state without s."""
+    return ca.exp(log_weights / 2) * x[1:]
+
+
+def _weighted_square(x, log_weights):
     # The vy, r and delta weights must stay well above zero for SQP convergence
     # (STEP3_SOLVER_ISSUES.md); they start at 10 as in Phase 1.
-    xi = x[1:]
-    L = ca.diag(ca.exp(log_weights / 2))
-    return ca.sumsqr(L.T @ xi)
+    return ca.sumsqr(_scaled_state(x, log_weights))
+
+
+def correlation_factor(couplings, size):
+    """Lower-triangular C with unit-length rows, so that R = C C' is a correlation matrix.
+
+    Row i holds [couplings of row i, 1] divided by its length; the couplings
+    fill the strict lower triangle row by row: (1,0), (2,0), (2,1), (3,0), ...
+    Works for CasADi symbols and for numpy arrays.
+    """
+    rows, k = [], 0
+    for i in range(size):
+        entries = [couplings[k + j] for j in range(i)] + [1.0]
+        k += i
+        length = ca.sqrt(sum(entry**2 for entry in entries))
+        rows.append([entry / length for entry in entries] + [0.0] * (size - i - 1))
+    return ca.vertcat(*[ca.horzcat(*row) for row in rows])
+
+
+@dataclass(frozen=True)
+class FullMatrixTheta(DiagonalTerminalTheta):
+    """Stage B: the diagonal weights of stage A plus 21 couplings (spec section 3).
+
+    P = D R D with the same weights, bounds and initial values as stage A, and
+    R = C C' a correlation matrix. A coupling z sets the off-diagonal entries of
+    its row of C; with all couplings 0, R = I and P equals stage A exactly.
+    ``coupling_max`` bounds each coupling (3 allows correlations up to about 0.95).
+    """
+
+    coupling_max: float = 3.0
+    form = "full"
+
+    @property
+    def size(self):
+        return len(self.weights)
+
+    def defaults(self):
+        values = super().defaults()
+        values["couplings"] = np.zeros(self.size * (self.size - 1) // 2)
+        return values
+
+    def space(self):
+        base = super().space()
+        count = self.size * (self.size - 1) // 2
+        boxes = OrderedDict(base.spaces)
+        if not self.coupling_max > 0:
+            raise ValueError("coupling_max must be positive, so that the zero default lies inside")
+        boxes["couplings"] = gym.spaces.Box(np.full(count, -self.coupling_max), np.full(count, self.coupling_max),
+                                            dtype=np.float64)
+        return gym.spaces.Dict(boxes)
+
+    def terminal_cost(self, x, symbols):
+        factor = correlation_factor(symbols["couplings"], self.size)
+        return ca.sumsqr(factor.T @ _scaled_state(x, symbols["log_weights"]))
+
+
+THETA_FORMS = {"diagonal": DiagonalTerminalTheta, "full": FullMatrixTheta}
+
+
+def theta_spec(form="diagonal"):
+    """The theta definition of a form name ("diagonal" or "full")."""
+    if form not in THETA_FORMS:
+        raise ValueError(f"Unknown theta form {form!r}, expected one of {sorted(THETA_FORMS)}")
+    return THETA_FORMS[form]()
 
 
 def build_leapc_ocp(
@@ -148,7 +220,7 @@ def build_leapc_ocp(
     model.p = track
     model.disc_dyn_expr = _rk4(lambda *args: expressions(*args)[0], x, u, track, dt, substeps)
     model.cost_expr_ext_cost = stage_cost
-    model.cost_expr_ext_cost_e = _terminal_cost(x, symbols["log_weights"])
+    model.cost_expr_ext_cost_e = theta.terminal_cost(x, symbols)
     model.con_h_expr = h
     model.con_h_expr_e = h
     ocp.model = model
@@ -189,8 +261,9 @@ def build_diff_mpc(
 ):
     """Compile the batched differentiable MPC; return (mpc, param_space, defaults).
 
-    Call it with ``params`` holding "log_weights" (B, 7) and "track"
-    (B, N+1, 3) = [curvature, ey_min, ey_max]. Use float64
+    Call it with ``params`` holding "log_weights" (B, 7), for the full-matrix
+    form also "couplings" (B, 21), and "track" (B, N+1, 3) = [curvature, ey_min,
+    ey_max]. Use float64
     states: progress s reaches kilometres. Give each configuration its own
     export directory, so compiled code can be reused.
 

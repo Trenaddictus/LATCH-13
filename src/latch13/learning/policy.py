@@ -17,7 +17,7 @@ from mpc_sac.rl.mpc_actor import HierachicalMPCActor, HierachicalMPCActorConfig
 from mpc_sac.utils import torch_gym
 from torch import nn
 
-from latch13.controllers.leapc_ocp import DiagonalTerminalTheta
+from latch13.controllers.leapc_ocp import DiagonalTerminalTheta, theta_spec
 
 
 def actor_config(constant_theta=False):
@@ -52,6 +52,11 @@ def run_config(run):
     return json.loads((Path(run) / "run_config.json").read_text(encoding="utf-8"))
 
 
+def run_theta_spec(run):
+    """The theta form a run was trained with (runs before 2026-11-29 are all diagonal)."""
+    return theta_spec(run_config(run)["args"].get("theta", "diagonal"))
+
+
 def best_checkpoint(run):
     """(step, validation score) of the saved checkpoint with the best validation score."""
     run = Path(run)
@@ -74,7 +79,7 @@ def load_actor(run, step, observation_space, action_space, controller=None):
     args = run_config(run)["args"]
     dtype = getattr(torch, args.get("dtype", "float64"))
     actor = HierachicalMPCActor(actor_config(args.get("constant_theta", False)), observation_space,
-                                action_space, controller if controller is not None else ThetaOnly())
+                                action_space, controller if controller is not None else ThetaOnly(run_theta_spec(run)))
     actor = actor.to(dtype=dtype)
     actor.load_state_dict(torch.load(run / "ckpts" / f"{step}_pi.ckpt", weights_only=False))
     return actor.eval()
