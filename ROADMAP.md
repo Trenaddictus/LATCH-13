@@ -1,6 +1,6 @@
 # ROADMAP: Learned terminal cost for short-horizon MPC (SSY226, group 13)
 
-Status as of 2026-11-23. Repo: `~/Refactor`, branch `feature/track-edges`
+Status as of 2026-11-25. Repo: `~/Refactor`, branch `feature/optuna-preparations`
 (remote `git@github.com:Trenaddictus/LATCH-13.git`). Platform: WSL2 Ubuntu 22.04, Python 3.11, uv venv `~/Refactor/.venv`.
 
 This file is the working plan for Claude Code. Read it together with:
@@ -39,7 +39,7 @@ tracking error low and never leaving the track.
 
 ---
 
-## 1. Current state (2026-11-23)
+## 1. Current state (2026-11-25)
 
 - **Phase 1 is done.** The Frenet MPC (`controllers/ocp.py`) rewards progress (`−q_s·ṡ`, `q_s = 1`, no
   `v_ref`). Stage parameters are `p = [κ, ey_min, ey_max]`.
@@ -64,9 +64,21 @@ tracking error low and never leaving the track.
   - `simulation/env.py`: the RL environment.
 - **Checks:** `scripts/check_track.py`, `check_sensitivities.py`, `check_env.py`, `check_planner.py`.
 - **RL:** `controllers/planner.py` and `scripts/train_rl.py` (SAC-ZOP) run end to end (Step 11).
-- **Next:** Step 12 (first training run). The stage weights are frozen (2026-11-24); it still waits for
-  the `vx` weight bound and the other group decisions in `docs/PROBLEM_SPEC.md` §10.
-- **Nothing since commit `a4c6631`** (Steps 1–2) is committed.
+  - Settings decided 2026-11-24: failure penalty 100, tracking weight 1.0, validation on corners 12+13 and
+    the hairpin, `vx` bound [0.001, 0.05].
+- **RL results so far** (Steps 12 and 13, 4 seeds × 200 000 steps each, one start per evaluation):
+  - **Constant θ (12b):** 3 of 4 seeds lap; best lap 200.80 s (79 % of the gap N = 10 → N = 38 closed).
+  - **Road-dependent θ (13b):** 3 of 4 seeds lap; best lap 202.64 s.
+  - **References:** N = 10 default 224.16 s, N = 38 194.40 s.
+  - **With identical settings,** road-dependence has not shown an advantage yet.
+  - **The validation score does not rank controllers by lap time** (Step 12).
+- **Comparison tool:** `scripts/compare.py` drives N = 38, N = 10 default and any number of learned
+  policies from the same start, with the live view. `policies/` holds the best checkpoint of each 12b and
+  13b run (see its README).
+- **Next:** a validation closer to lap time (re-score the saved checkpoints), then the Step 15 evaluation
+  (several starts, mean ± spread over seeds). Step 14 (SAC-FOP) has not started.
+- **Committed:** everything up to 2026-11-24 is in commit `3c26cf5` on `feature/optuna-preparations`
+  (not yet pushed as of 2026-11-25).
 
 Starting point before Step 1 (2026-11-20), for reference:
 
@@ -558,8 +570,9 @@ Run the Leap-C OCP in the Phase 1 closed loop with θ fixed to the default termi
 **Acceptance.** N = 38 and N = 10 results match steps 4 and 5 (same lap result, metrics within noise).
 
 ### Step 10 — `RacingEnv`
-**Status:** done (2026-11-22). Reward, penalty, time limit, split, score and start distribution are
-placeholders until the group decides them.
+**Status:** done (2026-11-22). Reward, penalty, time limit, split and validation score were decided on
+2026-11-24 (Step 7). The reward and validation were changed for Step 13b on the same day: tracking weight
+1.0, validation including the hairpin. Only the start distribution is still a proposal.
 
 Run the acceptance test: `python scripts/check_env.py` (`--steps-long 10000` for four N = 38 laps;
 28 checks).
@@ -707,8 +720,7 @@ reward, `success_rate` and solver statistics, and saves checkpoints.
 
 ### Stage-weight tuning (D6)
 **Status:** done. **Frozen on 2026-11-24** by David ("for now"), so that RL training can start.
-Changing them later invalidates every trained θ (Phase 4). Record the commit that contains them here
-once it is made.
+Changing them later invalidates every trained θ (Phase 4). They are in commit `3c26cf5`.
 - **N = 38:** the best of the first study (trial 99), robust over 4 laps with all three controllers.
 - **N = 10:** trial 84 of the first study, which is also trial 2 of the stricter study. It is not the
   best score in either study: both best-scoring sets failed outside the laps they were tuned on, and
@@ -848,12 +860,15 @@ Known limits:
 ## Phase 4 — Training
 
 **Prerequisite:** the stage cost weights from Optuna are frozen and committed (D5, D6), one set per
-horizon. If they change after training, the trained θ is invalid. Frozen on 2026-11-24; the commit is
-still to be made.
+horizon. If they change after training, the trained θ is invalid. Frozen on 2026-11-24, committed in
+`3c26cf5`.
 
 ### Step 12 — SAC-ZOP, constant θ
-**Status:** first runs done (2026-11-24). Result: unstable. Constant θ learns "maximum speed", which
-fails at the hairpin.
+**Status:** done for now (2026-11-24).
+- **First round** (tracking weight 0.1): unstable. Constant θ learned "maximum speed" and failed at the
+  hairpin.
+- **Rerun with the Step 13b settings (12b):** 3 of 4 seeds lap, best 200.80 s (results below). That is
+  as good as road-dependent θ.
 
 **Validation** (10 fixed episodes; the initial θ scores 296.6 on them):
 
@@ -1032,8 +1047,9 @@ seeds and not yet fully evaluated.
 - **Second round** (tracking weight 1.0, validation with the hairpin, 200 000 steps): seed 0 laps in
   202.64 s and handles the held-out test section; 2 of 4 seeds lap ("Second-round results").
 - **Open:**
-  - **Commit:** the runs record commit `cf94fb5`, but ran on later, uncommitted changes (reward,
-    validation sections, penalty, `vx` bound, logging). Commit them so the runs can be reproduced.
+  - **Commit:** the 12b and 13b runs record commit `cf94fb5` in their `run_config.json`, but ran on
+    the changes that are now committed in `3c26cf5`. Later edits touched only `compare.py` and the README
+    of `policies/`. Reproduce them from `3c26cf5`.
   - **Reliability:** 1 of 4 seeds clearly good.
   - **Evaluation:** several starts, mean ± spread over seeds (Step 15).
   - **Comparison with Step 12:** done (Step 12, "step12b"). With the same settings, constant θ is at
@@ -1123,6 +1139,80 @@ seeds and not yet fully evaluated.
   10 episodes, P = 100, the 3 m/s stop kept so it matches Step 12.
 - **Evaluate** with `compare.py --learned <run> --start test` and `--start lap`.
 Observation with road preview beyond the horizon; the network outputs θ per step.
+
+### Stage B — full-matrix terminal cost (started 2026-11-29)
+**Status:** done for now (2026-11-29). All 8 full-matrix policies finish lap, test section and hairpin
+(diagonal: 6 of 8 laps), but they are not faster than diagonal. The reruns of the 4 runs that stopped
+early confirm this.
+
+**Form (David, 2026-11-29): weights × correlation**, not the spec's plain Cholesky:
+`V_f = (D x̃)ᵀ R (D x̃)`, with `D = diag(exp(log_weights / 2))` and `R = C Cᵀ` a correlation matrix.
+- **C** is lower triangular with unit-length rows built from 21 couplings, each in [−3, 3] (correlations
+  up to about ±0.95).
+- **28 numbers:** the 7 weights keep exactly their stage A meaning, bounds and initial values (incl.
+  `vx` [0.001, 0.05]); the couplings only add cross terms.
+- **Why not the plain Cholesky form:** off-diagonal entries would also raise the diagonal weights and
+  bypass the `vx` bound.
+- **Code:** `FullMatrixTheta` and `theta_spec(form)` in `controllers/leapc_ocp.py`; `train_rl.py --theta
+  full`.
+- **Recorded per run:** the form is in each run's `run_config.json`; `compare.py`, `run_baseline.py
+  --learned` and `check_sensitivities.py --theta full` pick it up.
+
+**Checks (2026-11-29):**
+- **All-zero couplings give exactly the diagonal θ:** u0 and V identical (difference 0) over 60 starts.
+- **Random couplings change u0 by 1.6 m/s³** in the median case: they matter.
+- **R** has a unit diagonal and stays positive semi-definite for any couplings.
+- **The gradient check of the diagonal form is unchanged** (seed 1: the known steering-pinned case #180
+  only). The full form's check is running.
+- **Short training runs** of both variants run end to end, and `compare.py` / `run_baseline.py --learned`
+  load them.
+- **Parallel first builds collide:** two runs compiling the same new solver at once fail (one read
+  half-built files). Build once before starting runs in parallel.
+
+**Runs:** Step 12b/13b settings with `--theta full`, 4 seeds × 200 000 steps each.
+- `results/rl/step12c_constant_full_seed{0,1,2,3}`: compare with 12b.
+- `results/rl/step13c_road_full_seed{0,1,2,3}`: compare with 13b.
+
+**Results (2026-11-29)**, best checkpoint by validation of each seed, one start each
+(`results/compare/full_matrix_{lap,test,hairpin}`, diagonal hairpin in `results/compare/diagonal_hairpin`):
+
+| | Laps finished | Mean lap (finished) | Test finished / mean | Hairpin finished / mean |
+|---|---|---|---|---|
+| 12b, diagonal constant | 3 of 4 | 202.43 s | 4 of 4 / 29.26 s | 4 of 4 / 30.72 s |
+| **12c, full constant** | **4 of 4** | 202.50 s | 4 of 4 / 29.90 s | 4 of 4 / **30.46 s** |
+| 13b, diagonal road | 3 of 4 | 207.20 s | 3 of 4 / 30.03 s | 3 of 4 / 32.37 s (one time limit) |
+| **13c, full road** | **4 of 4** | **204.06 s** | **4 of 4** / 30.04 s | **4 of 4** / 31.38 s |
+
+Per seed, full lap (references: N = 38 194.40 s, N = 10 default 224.16 s):
+- **12c:** 201.12 / 203.92 / 203.36 / 201.60 s;
+- **13c:** 205.04 / 203.28 / 202.48 / 205.44 s.
+- **Max |ey|** on the lap: 1.0–1.1 m (12c) and 1.0–1.9 m (13c), against 0.8–1.2 m (12b) and 1.1–1.8 m (13b).
+
+- **The full matrix makes training more reliable:** 8 of 8 policies finish everything, against 6 of 8
+  laps with the diagonal θ.
+- **Not faster:**
+  - **constant:** about the same mean lap time as 12b (202.5 vs 202.4 s); the best lap overall is still
+    12b seed 3 (200.80 s);
+  - **road-dependent:** 3 s faster on average than 13b, mainly because no seed is as slow as 13b's
+    worst.
+- **Accuracy:** about the same as diagonal, slightly worse at the extremes.
+- **Short runs:** four runs stopped early (memory) at 130 000–180 000 steps.
+  - **Reruns from scratch** (`results/rl/*_rerun`, 2026-11-29): every validation score they share with
+    the originals is identical, so **training is exactly reproducible for a given seed**.
+  - **Lengths:** three reached 200 000 steps; 12c seed 2 was killed again while saving at the end (190 000).
+  - **Changed best checkpoints** (two):
+    - 12c seed 3 → 170 000 steps: lap 201.28 s, test 29.44 s, hairpin 29.52 s, max |ey| on the lap
+      1.79 m;
+    - 13c seed 3 → 180 000 steps: lap 206.64 s, test 30.96 s, hairpin 33.12 s.
+  - **Totals with the reruns:**
+    - **12c:** 4 of 4 everywhere; mean lap 202.42 s, test 30.16 s, hairpin 30.32 s;
+    - **13c:** 4 of 4 everywhere; mean lap 204.36 s, test 29.86 s, hairpin 31.46 s.
+  - **The conclusion is unchanged:** more reliable, not faster.
+- **Checkpoint choice again questionable:** several "best" checkpoints are early (12c seed 2 at 20 000
+  steps), because the validation score is weakly related to lap time.
+- **Memory lesson:** 8 runs in parallel ran out of 7 GB near the end. The replay buffer grows to about
+  1 GB per run, and saving it needs extra memory. Five runs were killed while saving, leaving an empty
+  `last_buffer.ckpt`, so they could not be resumed. Keep at most 4 long runs in parallel.
 
 ### Step 14 — SAC-FOP
 **Status:** not started
